@@ -11,10 +11,6 @@
   </picture>
 </a>
 
-## Support my open source work
-
-If a package I maintain or a fix I contributed helped your project, you can [sponsor me on GitHub](https://github.com/sponsors/vjymisal0) or [leave a one-time tip](https://buymeacoffee.com/vjymisal0). Your support helps me spend time reproducing bugs, writing regression tests and keeping packages up to date.
-
 ## Selected Open Source Contributions
 
 A selection of merged fixes, features, and tests contributed upstream:
