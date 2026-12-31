@@ -11,7 +11,7 @@ import hashlib
 # Repository permissions: read:Commit statuses, read:Contents, read:Issues, read:Metadata, read:Pull Requests
 HEADERS = {'authorization': 'token '+ os.environ['ACCESS_TOKEN']}
 USER_NAME = os.environ['USER_NAME'] # 'vjymisal0'
-QUERY_COUNT = {'user_getter': 0, 'follower_getter': 0, 'graph_repos_stars': 0, 'recursive_loc': 0, 'graph_commits': 0, 'loc_query': 0}
+QUERY_COUNT = {'user_getter': 0, 'follower_getter': 0, 'graph_repos_stars': 0, 'repo_loc': 0, 'graph_commits': 0, 'loc_query': 0}
 
 
 def daily_readme(birthday):
@@ -131,32 +131,22 @@ def graph_repos_stars(count_type, owner_affiliation, cursor=None, add_loc=0, del
             return stars_counter(request.json()['data']['user']['repositories']['edges'])
 
 
-def recursive_loc(owner, repo_name, data, cache_comment, addition_total=0, deletion_total=0, my_commits=0, cursor=None):
+def repo_loc(owner, repo_name):
     """
-    Uses GitHub's GraphQL v4 API and cursor pagination to fetch 100 commits from a repository at a time
+    Adds up the additions, deletions and commits authored by me on a repository's default branch.
+    Asks GitHub for my commits only, so large forks need few requests.
+    Returns None if a request fails, so the caller can keep the cached values and retry on the next run.
     """
-    query_count('recursive_loc')
     query = '''
-    query ($repo_name: String!, $owner: String!, $cursor: String) {
+    query ($repo_name: String!, $owner: String!, $cursor: String, $author_id: ID!) {
         repository(name: $repo_name, owner: $owner) {
             defaultBranchRef {
                 target {
                     ... on Commit {
-                        history(first: 100, after: $cursor) {
-                            totalCount
-                            edges {
-                                node {
-                                    ... on Commit {
-                                        committedDate
-                                    }
-                                    author {
-                                        user {
-                                            id
-                                        }
-                                    }
-                                    deletions
-                                    additions
-                                }
+                        history(first: 100, after: $cursor, author: {id: $author_id}) {
+                            nodes {
+                                additions
+                                deletions
                             }
                             pageInfo {
                                 endCursor
@@ -168,35 +158,27 @@ def recursive_loc(owner, repo_name, data, cache_comment, addition_total=0, delet
             }
         }
     }'''
-    variables = {'repo_name': repo_name, 'owner': owner, 'cursor': cursor}
-    request = post_graphql_with_retry(query, variables)
-    if request.status_code == 200:
-        data_json = request.json().get('data', {}) or {}
-        repo_data = data_json.get('repository')
-        if repo_data and repo_data.get('defaultBranchRef') is not None:
-            return loc_counter_one_repo(owner, repo_name, data, cache_comment, repo_data['defaultBranchRef']['target']['history'], addition_total, deletion_total, my_commits)
-        else:
-            return (addition_total, deletion_total, my_commits)
-    
-    force_close_file(data, cache_comment)
-    print(f"Warning: recursive_loc failed for {owner}/{repo_name} with status {request.status_code}. Preserving cache.")
-    return (addition_total, deletion_total, my_commits)
-
-
-def loc_counter_one_repo(owner, repo_name, data, cache_comment, history, addition_total, deletion_total, my_commits):
-    """
-    Recursively call recursive_loc (since GraphQL can only search 100 commits at a time)
-    only adds the LOC value of commits authored by me
-    """
-    for node in history['edges']:
-        if node['node']['author']['user'] == OWNER_ID:
+    additions = deletions = my_commits = 0
+    cursor = None
+    while True:
+        query_count('repo_loc')
+        variables = {'repo_name': repo_name, 'owner': owner, 'cursor': cursor, 'author_id': OWNER_ID['id']}
+        request = post_graphql_with_retry(query, variables)
+        body = request.json() if request.status_code == 200 else {}
+        repository = (body.get('data') or {}).get('repository')
+        if body.get('errors') or repository is None:
+            print(f"Warning: could not count lines in a repository (HTTP {request.status_code}). Keeping its cached values.")
+            return None
+        if repository['defaultBranchRef'] is None: # If the repo is empty
+            return additions, deletions, my_commits
+        history = repository['defaultBranchRef']['target']['history']
+        for commit in history['nodes']:
             my_commits += 1
-            addition_total += node['node']['additions']
-            deletion_total += node['node']['deletions']
-
-    if history['edges'] == [] or not history['pageInfo']['hasNextPage']:
-        return addition_total, deletion_total, my_commits
-    else: return recursive_loc(owner, repo_name, data, cache_comment, addition_total, deletion_total, my_commits, history['pageInfo']['endCursor'])
+            additions += commit['additions']
+            deletions += commit['deletions']
+        if not history['pageInfo']['hasNextPage']:
+            return additions, deletions, my_commits
+        cursor = history['pageInfo']['endCursor']
 
 
 def loc_query(owner_affiliation, comment_size=0, force_cache=False, cursor=None, edges=[]):
@@ -246,7 +228,7 @@ def loc_query(owner_affiliation, comment_size=0, force_cache=False, cursor=None,
 def cache_builder(edges, comment_size, force_cache, loc_add=0, loc_del=0):
     """
     Checks each repository in edges to see if it has been updated since the last time it was cached
-    If it has, run recursive_loc on that repository to update the LOC count
+    If it has, run repo_loc on that repository to update the LOC count
     """
     cached = True # Assume all repositories are cached
     filename = 'cache/'+hashlib.sha256(USER_NAME.encode('utf-8')).hexdigest()+'.txt' # Create a unique filename for each user
@@ -275,7 +257,8 @@ def cache_builder(edges, comment_size, force_cache, loc_add=0, loc_del=0):
                 if int(commit_count) != edges[index]['node']['defaultBranchRef']['target']['history']['totalCount']:
                     # if commit count has changed, update loc for that repo
                     owner, repo_name = edges[index]['node']['nameWithOwner'].split('/')
-                    loc = recursive_loc(owner, repo_name, data, cache_comment)
+                    loc = repo_loc(owner, repo_name)
+                    if loc is None: continue
                     data[index] = repo_hash + ' ' + str(edges[index]['node']['defaultBranchRef']['target']['history']['totalCount']) + ' ' + str(loc[2]) + ' ' + str(loc[0]) + ' ' + str(loc[1]) + '\n'
             except TypeError: # If the repo is empty
                 data[index] = repo_hash + ' 0 0 0 0\n'
@@ -302,18 +285,6 @@ def flush_cache(edges, filename, comment_size):
         f.writelines(data)
         for node in edges:
             f.write(hashlib.sha256(node['node']['nameWithOwner'].encode('utf-8')).hexdigest() + ' 0 0 0 0\n')
-
-
-def force_close_file(data, cache_comment):
-    """
-    Forces the file to close, preserving whatever data was written to it
-    This is needed because if this function is called, the program would've crashed before the file is properly saved and closed
-    """
-    filename = 'cache/'+hashlib.sha256(USER_NAME.encode('utf-8')).hexdigest()+'.txt'
-    with open(filename, 'w') as f:
-        f.writelines(cache_comment)
-        f.writelines(data)
-    print('There was an error while writing to the cache file. The file,', filename, 'has had the partial data saved and closed.')
 
 
 def stars_counter(data):
